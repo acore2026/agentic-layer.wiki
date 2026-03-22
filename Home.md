@@ -11,29 +11,29 @@ graph TD
     subgraph "External Channels"
         TG["Telegram"]:::external
         FS["Feishu"]:::external
-        WA["WhatsApp"]:::external
         SMS:::external
+        A2UI["A2UI-APP<br/>(Vue.js/React)"]:::external
     end
 
     %% A2UI Layer
-    subgraph "A2UI Layer (New)"
-        OmniGW["<b>Omnichannel Gateway (A2UI)</b><br/>Webhook Receiver & Normalizer"]:::a2ui
+    subgraph "Typescript"
+        OmniGW["<b>Omnichannel Gateway</b><br/>Long polling & Webhook Receiver"]:::a2ui
     end
 
     %% Agentic Core
-    subgraph "6G Agentic Core (Go MVP)"
+    subgraph "Agentc Layer(golang)"
         AAIHF["<b>AAIHF</b><br/>(adk-go Reasoner)"]:::ai
-        ACRF["<b>ACRF</b><br/>(Skill Registry)"]:::ai
+        ACRF["<b>ACRF</b><br/>(Skill Registry)<br/>map[string]SkillProfile"]:::ai
         IGW["<b>A-IGW</b><br/>(Fleet Translator)"]:::ai
     end
 
     %% Legacy Core
-    subgraph "Legacy 5G Core"
-        F5GC["<b>free5gc NFs</b><br/>(AMF, SMF, NEF)"]:::core
+    subgraph "Legacy 5G Core(golang)"
+        F5GC["<b>free5gc NFs</b><br/>(AMF, SMF, PCF)"]:::core
     end
 
     %% Connections
-    TG & FS & WA & SMS -- "Platform-specific Webhooks" --> OmniGW
+    TG & FS & SMS -- "Platform-specific Format msg" --> OmniGW
     OmniGW -- "Normalized JSON Intent" --> AAIHF
     AAIHF -- "1. SearchSkill()" --> ACRF
     AAIHF -- "2. ExecuteSkill()" --> IGW
@@ -42,10 +42,13 @@ graph TD
     %% Return Path
     IGW -. "Status" .-> AAIHF
     AAIHF -. "Final LLM Response" .-> OmniGW
-    OmniGW -. "Formatted Chat Message" .-> TG
+    
 ```
+1. 先只对接Telegram（OTT即时通信领域）和SMS（IMS领域），飞书对接需要域名、HTTPS和证书，暂不具备条件
+2. Google提案中提到的A2UI-APP，目前Telegram等应用都不支持，需要单独开发应用（用Vue或者React）
 
 # 第一阶段实现设计
+## 流程演绎
 ```mermaid
 sequenceDiagram
     autonumber
@@ -71,18 +74,18 @@ sequenceDiagram
     end
 
     %% Stage 1: Intent
-    Note over User, AAIHF: Stage 1: Intent (The "Why")
+    Note over User, AAIHF: Stage 1: Intent
     User->>OmniGW: Chat: "Wake up fleet for firmware update"
     OmniGW->>AAIHF: POST /intent {prompt, user_id}
     Note over AAIHF: LLM processes natural language<br/>Determines required capability
     
     %% Stage 2: Skill
-    Note over AAIHF, ACRF: Stage 2: Skill (The "Interface")
+    Note over AAIHF, ACRF: Stage 2: Skill
     AAIHF->>ACRF: SearchSkill("mcp://skill/device/fleet-update")
     ACRF-->>AAIHF: Return Profile (AgenticService-URI: http://igw:8081/invoke)
     
     %% Stage 3: Service Directive
-    Note over AAIHF, NEF: Stage 3: Service Directive (The "How")
+    Note over AAIHF, NEF: Stage 3: Service Directive
     AAIHF->>IGW: ExecuteSkill (POST /invoke)
     
     Note over IGW: A-IGW acts as Universal Translator<br/>Maps 1 Skill to 3 Core APIs
@@ -103,37 +106,43 @@ sequenceDiagram
     AAIHF-->>OmniGW: {response: "Fleet successfully woken up..."}
     OmniGW-->>User: Chat: "Fleet successfully woken up and QoS provisioned."
 ```
+1. ACRF实现简化：其注册表用一个简单的`map[string]SkillProfile`，只能做字符串匹配，没法实现语义搜索。
+2. AAIHSF实现简化：第3步SearchSkill时，直接使用`mcp://skill/device/fleet-update`。正常来说，应该携带required-skill=`ensure-device-reachability` or `mcp://skill/wake-up-devices`
 
-# 下一阶段实现设计
+
+
+# Skill注册流程演绎
 ```mermaid
-sequenceDiagram
-    autonumber
-    
-    box rgb(227, 242, 253) "6G Agentic Layer"
-    participant AAIHF as AAIHF (Core Reasoner)
-    participant ACRF as ACRF (Semantic Matching Engine)
-    participant VDB as Vector Database (Inside ACRF)
-    participant IGW as A-IGW (Target Node)
-    end
+flowchart TD
+    %% Styles
+    classDef req fill:#ffe0b2,stroke:#f57c00,stroke-width:2px;
+    classDef design fill:#bbdefb,stroke:#1976d2,stroke-width:2px;
+    classDef decision fill:#e1bee7,stroke:#8e24aa,stroke-width:2px;
+    classDef reg_multi fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px;
+    classDef reg_single fill:#e8f5e9,stroke:#388e3c,stroke-width:2px;
+    classDef registry fill:#fff9c4,stroke:#fbc02d,stroke-width:2px;
 
-    Note over AAIHF: LLM deduces an abstract goal<br/>from the user's raw prompt
+    %% Nodes
+    Req["<b>1. New Requirement</b><br/>e.g., 3rd party app needs to wake up UEs"]:::req
     
-    AAIHF->>ACRF: Nacrf_SkillDiscovery_Request<br/>(required-skill: "ensure-device-reachability")
+    Eng["<b>2. Human Engineering & Design</b><br/>Map requirement to existing/new 3GPP APIs"]:::design
+    SkillDef["<b>Define 'Agentic Skill'</b><br/>Create the Skill URI (e.g., mcp://skill/device/fleet-update)"]:::design
     
-    Note over ACRF: Step 1: Vector Conversion<br/>Translates text intent into a<br/>high-dimensional math vector
+    Dec{"<b>3. Architectural Decision:</b><br/>Does this sequence cross<br/>multiple NFs?"}:::decision
     
-    ACRF->>VDB: Query: [0.12, -0.88, 0.45, ...]
+    IGW["<b>Interworking Gateway / NEF</b><br/>Takes responsibility to act as translator<br/>Registers the Skill"]:::reg_multi
+    SingleNF["<b>Specific Target NF (e.g., PCF)</b><br/>Takes direct responsibility<br/>Registers the Skill"]:::reg_single
     
-    Note over VDB: Step 2: Similarity Search<br/>Calculates distance between the query<br/>and all registered network skills
+    ACRF[("<b>ACRF / Enhanced NRF</b><br/>Dynamic Skill Registry stores the Capability")]:::registry
+
+    %% Flow
+    Req --> Eng
+    Eng --> SkillDef
+    SkillDef --> Dec
     
-    VDB-->>ACRF: Best Match: "mcp://skill/device/fleet-update"
+    Dec -- "Yes (Cross-NF)" --> IGW
+    Dec -- "No (Single NF)" --> SingleNF
     
-    Note over ACRF: Step 3: Confidence Check<br/>Similarity Score = 0.94<br/>(Exceeds 0.85 Confidence Threshold)
-    
-    ACRF-->>AAIHF: Nacrf_SkillDiscovery_Response<br/>(AgenticService-URI: http://igw:8081/invoke)
-    
-    Note over AAIHF, IGW: The LLM now knows exactly WHERE to send the command
-    AAIHF->>IGW: ExecuteSkill (POST /invoke)
-    
-    Note over IGW: Gateway executes 3GPP signaling...
+    IGW -. "Nacrf_SkillManagement_Register Request" .-> ACRF
+    SingleNF -. "Nacrf_SkillManagement_Register Request" .-> ACRF
 ```
